@@ -12,7 +12,7 @@
 # limitations under the License.
 
 
-from light_malib.utils.logger import Logger
+from collections import OrderedDict
 from light_malib.utils.timer import Timer
 import queue
 from readerwriterlock import rwlock
@@ -42,10 +42,9 @@ class Table:
         self.lock = rwlock.RWLockRead()
 
         # meta data/structure
-        # TODO(jh): some of followings need to be protected separately if we support multiple writes/reads
         self.avail_indices = queue.Queue()
-        # TODO(jh): may use a priority queue here!
-        self.used_indices = queue.Queue()
+        # Ordered membership lets usage-based eviction remove a slot from FIFO.
+        self.used_indices = OrderedDict()
         self.flags = np.zeros_like(self.data, dtype=bool)
         self.usage_ctrs = np.zeros_like(self.data, dtype=int)
         self.insert_timestamps = np.zeros_like(self.data, dtype=float)
@@ -96,15 +95,18 @@ class Table:
             indices = self._get_avail_indices(n)
             # insert data
             indices = np.array(indices, dtype=int)
-            samples = np.array(samples, dtype=object)
-            self._insert(indices, samples)
+            # np.array(..., dtype=object) may still stack equal-shaped tensors.
+            batch = np.empty(n, dtype=object)
+            for i, sample in enumerate(samples):
+                batch[i] = sample
+            self._insert(indices, batch)
 
     def _get_avail_indices(self, n):
         assert n <= self.capacity
         if self.avail_indices.qsize() < n:
             remained = n - self.avail_indices.qsize()
             # FIFO: pop remained from used_indices
-            evicted_indices = [self.used_indices.get_nowait() for i in range(remained)]
+            evicted_indices = [self.used_indices.popitem(last=False)[0] for _ in range(remained)]
             self._evict(evicted_indices)
 
         indices = [self.avail_indices.get_nowait() for i in range(n)]
@@ -130,6 +132,7 @@ class Table:
         self.flags[indices] = False
         self.usage_ctrs[indices] = 0
         for index in indices:
+            self.used_indices.pop(index, None)
             self.avail_indices.put_nowait(index)
 
     def _insert(self, indices, samples):
@@ -139,51 +142,48 @@ class Table:
         self.insert_timestamps[indices] = time.time()
 
         for index in indices:
-            self.used_indices.put_nowait(index)
+            self.used_indices[index] = None
 
     def read(self, n, timeout=None):
-        start_time = time.time()
-        assert n <= self.capacity
+        """Reserve, sample and retire slots under one lock; never sleep holding it."""
+        if not 0 < n <= self.capacity:
+            raise ValueError("read size must be between 1 and capacity")
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while True:
+            # Reading also mutates usage, rate limits, FIFO and availability.
+            lock = self.lock.gen_wlock()
+            remaining = -1 if deadline is None else max(0.0, deadline - time.monotonic())
+            if not lock.acquire(timeout=remaining):
+                return None
+            try:
+                if self.first_read:
+                    self.timer.record("read_start")
+                    self.first_read = False
+                available = np.flatnonzero(self.flags)
+                if len(available) >= n and self.rate_limiter.is_reading_available(n):
+                    indices = self.sampler.sample(available, n)
+                    samples = list(self.data[indices])
+                    self.usage_ctrs[indices] += 1
+                    self.last_usage_timestamps[indices] = time.time()
+                    if self.sample_max_usage is not None:
+                        expired = indices[self.usage_ctrs[indices] >= self.sample_max_usage]
+                        if len(expired):
+                            self._evict(expired)
+                    self.read_ctr += 1
+                    self.read_num += len(samples)
+                    return samples
 
-        # TODO(jh): only use rlock is wrong in the multiprocessing setting. because meta data is changed!
-        rlock = self.lock.gen_rlock()
-
-        while (timeout is None) or (time.time() - start_time < timeout):
-            rlock.acquire()
-            if self.first_read:
-                self.timer.record("read_start")
-                self.first_read = False
-            avail_indices = np.nonzero(self.flags)[0]
-            avail_num = len(avail_indices)
-            # maybe we could use condition here...
-            # it is now fine because we only have a single reader actually...hhh
-            if avail_num < n or not self.rate_limiter.is_reading_available(n):
-                rlock.release()
-                # wait
-                self.total_read_wait_time += self.wait_time
-                time.sleep(self.wait_time)
-            else:
-                indices = self.sampler.sample(avail_indices, n)
-                samples = list(self.data[indices])
-
-                self.usage_ctrs[indices] += 1
-                self.last_usage_timestamps[indices] = time.time()
-
-                # control the max usage
-                if self.sample_max_usage is not None:
-                    indices_of_indices = np.nonzero(
-                        self.usage_ctrs[indices] >= self.sample_max_usage
-                    )[0]
-                    if len(indices_of_indices) > 0:
-                        removed_indices = indices[indices_of_indices]
-                        self._evict(removed_indices)
-
-                self.read_ctr += 1
-                self.read_num += len(samples)
-                rlock.release()
-
-                return samples
-        return None
+                delay = self.wait_time
+                if deadline is not None:
+                    delay = min(delay, deadline - time.monotonic())
+                    if delay <= 0:
+                        return None
+                self.total_read_wait_time += delay
+            finally:
+                lock.release()
+            time.sleep(delay)
+            if deadline is not None and time.monotonic() >= deadline:
+                return None
 
     def get_statistics(self):
         with self.lock.gen_rlock():

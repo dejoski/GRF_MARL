@@ -11,5 +11,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from .policy_server import PolicyServer
-from .data_server import DataServer
+# Keep local replay-table users independent of the distributed server imports.
+__all__ = ["PolicyServer", "DataServer"]
+
+
+def __getattr__(name):
+    if name == "PolicyServer":
+        from .policy_server import PolicyServer
+
+        return PolicyServer
+    if name == "DataServer":
+        from .data_server import DataServer
+
+        return DataServer
+    raise AttributeError(name)

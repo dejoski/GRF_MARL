@@ -12,8 +12,6 @@
 # limitations under the License.
 
 import numpy as np
-import time
-from light_malib.utils.logger import Logger
 
 
 class Sampler:

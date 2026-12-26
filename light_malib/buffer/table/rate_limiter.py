@@ -23,7 +23,7 @@ class RateLimiter:
             return False
         if self.r_w_ratio is not None:
             max_read_num = self.table.write_num * self.r_w_ratio
-            if self.table.read_num + batch_size >= max_read_num:
+            if self.table.read_num + batch_size > max_read_num:
                 return False
         # else
         return True

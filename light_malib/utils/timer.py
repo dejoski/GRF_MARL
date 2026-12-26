@@ -59,14 +59,15 @@ class Timer:
         res = round(t2 - t1, 8)
         if name is not None:
             self.elapses[name] += res
-            self.elapses[name] += 1
+            self.elapses_ctr[name] += 1
         return res
 
     def elapse(self, name, mode="mean"):
         if mode == "mean":
-            return self.elapses[name] / self.elapses_ctr[name]
+            count = self.elapses_ctr.get(name, 0)
+            return self.elapses[name] / count if count else None
         elif mode == "sum":
-            return self.elapses[name]
+            return self.elapses.get(name, 0)
         else:
             raise NotImplementedError
 

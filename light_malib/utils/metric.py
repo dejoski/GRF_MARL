@@ -12,7 +12,7 @@
 # limitations under the License.
 
 
-from collections import deque
+from numbers import Integral
 import numpy as np
 
 
@@ -34,9 +34,11 @@ class SlidingMetric:
     def __init__(self, **kwargs):
         window_size = kwargs["window_size"]
         init_list = kwargs.get("init_list", [])
-        self.window_size = window_size
-        self.window = list(init_list)
-        self.ptr = len(self.window)
+        if isinstance(window_size, bool) or not isinstance(window_size, Integral) or window_size < 1:
+            raise ValueError("window_size must be a positive integer")
+        self.window_size = int(window_size)
+        self.window = list(init_list)[-self.window_size:]
+        self.ptr = len(self.window) % self.window_size
 
     def update(self, value):
         if len(self.window) < self.window_size:
